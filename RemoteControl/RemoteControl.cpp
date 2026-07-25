@@ -114,7 +114,7 @@ DWORD WINAPI HandleMouseThreadFuc(LPVOID lpThreadParameter)
 		if (msg.message == WM_HANDLE_MOUSE)
 		{
 			Packet* packet = (Packet*)msg.lParam;
-			HandleMouse(NULL);
+			HandleMouse(packet);
 			free(packet);
 		}
 	}
@@ -129,7 +129,7 @@ DWORD WINAPI HandleKeyBoardThreadFuc(LPVOID lpThreadParameter)
 		if (msg.message == WM_HANDLE_KEYBOARD)
 		{
 			Packet* packet = (Packet*)msg.lParam;
-			HandleKeyBoard(NULL);
+			HandleKeyBoard(packet);
 			free(packet);
 		}
 	}
@@ -183,7 +183,8 @@ int main()
 		}
 		else
 		{
-			std::cout << "接受数据失败！\r\n";
+			std::cout << "客户端断开连接！\r\n";
+			break;
 		}
 		
 		if (index > 0)
@@ -281,6 +282,9 @@ int InitServer()
 		return -3;
 	}
 
+	// 将创建成功的监听套接字写回全局变量，供 main 中的 accept 使用
+	g_server_socket = server_socket;
+
 	return 0;
 }
 
@@ -301,16 +305,21 @@ Packet* ParsePacket(char* buff, int len)  // 解析数据包
 			break;
 		}
 	}
+	// 检查是否有足够的数据读取 cmd 和 body_len（共8字节）
+	if (index + 8 > len)
+		return nullptr;
 	header.cmd = *(int*)(buff + index); index += 4;
 	header.body_len = *(int*)(buff + index); index += 4;
+	// 检查是否有完整的 body 数据
+	if (index + header.body_len > len)
+		return nullptr;
+
 	if (header.body_len == 0)
 	{
-		ppck = (Packet*)malloc(sizeof(PacketHeader));
-		// 拷贝包头
+		// +1 for null terminator，避免 body[0] 越界写入
+		ppck = (Packet*)malloc(sizeof(PacketHeader) + 1);
 		memcpy(&ppck->header, &header, sizeof(PacketHeader));
-		// 拷贝数据
-		memcpy(ppck->body, buff + index, header.body_len);
-		ppck->body[header.body_len] = '\0';  // null-terminate
+		ppck->body[0] = '\0';
 	}
 	// 数据部分
 	if (header.body_len > 0)
@@ -409,10 +418,7 @@ int HandleScreen(Packet* packet)
 	// 释放屏幕的上下文
 	ReleaseDC(NULL, hScreen);
 
-	// 转为一个网络流
-	image.Save("test.png", ::Gdiplus::ImageFormatPNG);
-	
-	// 从堆上申请一块变化的空间
+	// 从堆上申请一块可移动的内存空间
 	HGLOBAL hMen = GlobalAlloc(GMEM_MOVEABLE, 0);
 	if (hMen == NULL)
 	{
@@ -434,24 +440,31 @@ int HandleScreen(Packet* packet)
 		char* pdata = (char*)GlobalLock(hMen);
 		// 获取流长度
 		int len = GlobalSize(hMen);
-		// 发送数据
+		// 发送数据（循环发送直到全部发完）
 		Packet* packet = PackPacket(CMD_SCREEN, pdata, len);
-		int send_len = send(g_client_socket, (char*) & packet->header.magic, sizeof(PacketHeader) + 10, 0);
-		if (send_len > 0)
+		int total_len = GetPacketLen(packet);
+		int sent = 0;
+		while (sent < total_len)
 		{
-			printf("发送成功:%d\r\n", send_len);
+			int ret = send(g_client_socket, (char*)&packet->header.magic + sent, total_len - sent, 0);
+			if (ret == SOCKET_ERROR)
+			{
+				printf("发送失败\r\n");
+				break;
+			}
+			sent += ret;
 		}
-		else if (send_len < 0)
-		{
-			printf("失败发送:%d\r\n", send_len);
-		}
+		printf("发送成功:%d\r\n", sent);
 		free(packet);
 		// 解锁内存
 		GlobalUnlock(hMen);
 	}
 
 	// 释放流指针
-	pStream->Release();
+	if (pStream != NULL)
+	{
+		pStream->Release();
+	}
 	// 释放全局内存
 	GlobalFree(hMen);
 	// 释放图像DC

@@ -162,12 +162,13 @@ LRESULT CALLBACK winProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
 			// 发送数据
 			Mouse mouse;
-			mouse.action = WM_LBUTTONDOWN;
+			mouse.action = MOUSE_LDOWN;
 			mouse.ptXY.x = rxPos;
 			mouse.ptXY.y = ryPos;
 			Packet* packet = PackPacket(CMD_MOUSE, (char*)&mouse.action, sizeof(Mouse));
 			send(g_client_socket, (char*)&packet->header.magic, GetPacketLen(packet), 0);
 			free(packet);
+		}
 	}
 	break;
 	case WM_LBUTTONUP:
@@ -187,12 +188,13 @@ LRESULT CALLBACK winProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
 			// 发送数据
 			Mouse mouse;
-			mouse.action = WM_LBUTTONUP;
+			mouse.action = MOUSE_LUP;
 			mouse.ptXY.x = rxPos;
 			mouse.ptXY.y = ryPos;
 			Packet* packet = PackPacket(CMD_MOUSE, (char*)&mouse.action, sizeof(Mouse));
 			send(g_client_socket, (char*)&packet->header.magic, GetPacketLen(packet), 0);
 			free(packet);
+		}
 	}
 	break;
 	case WM_LBUTTONDBLCLK:
@@ -211,12 +213,13 @@ LRESULT CALLBACK winProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
 			// 发送数据
 			Mouse mouse;
-			mouse.action = WM_LBUTTONDBLCLK;
+			mouse.action = MOUSE_LDCLICK;
 			mouse.ptXY.x = rxPos;
 			mouse.ptXY.y = ryPos;
 			Packet* packet = PackPacket(CMD_MOUSE, (char*)&mouse.action, sizeof(Mouse));
 			send(g_client_socket, (char*)&packet->header.magic, GetPacketLen(packet), 0);
 			free(packet);
+		}
 	}
 	break;
 	case WM_RBUTTONDOWN:
@@ -236,15 +239,16 @@ LRESULT CALLBACK winProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
 			// 发送数据
 			Mouse mouse;
-			mouse.action = WM_RBUTTONDOWN;
+			mouse.action = MOUSE_RDOWN;
 			mouse.ptXY.x = rxPos;
 			mouse.ptXY.y = ryPos;
 			Packet* packet = PackPacket(CMD_MOUSE, (char*)&mouse.action, sizeof(Mouse));
 			send(g_client_socket, (char*)&packet->header.magic, GetPacketLen(packet), 0);
 			free(packet);
 		}
+	}
 
-		break;
+	break;
 	case WM_RBUTTONUP:
 	{
 		// 拿到鼠标当前的位置（位于客户区的位置）
@@ -263,7 +267,7 @@ LRESULT CALLBACK winProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
 			// 发送数据
 			Mouse mouse;
-			mouse.action = WM_RBUTTONUP;
+			mouse.action = MOUSE_RUP;
 			mouse.ptXY.x = rxPos;
 			mouse.ptXY.y = ryPos;
 			Packet* packet = PackPacket(CMD_MOUSE, (char*)&mouse.action, sizeof(Mouse));
@@ -274,7 +278,8 @@ LRESULT CALLBACK winProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 			OutputDebugString(buff);
 			free(packet);
 		}
-		break;
+	}
+	break;
 
 	// 键盘信息
 	case WM_KEYDOWN:
@@ -299,44 +304,45 @@ LRESULT CALLBACK winProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 DWORD WINAPI SendScreenCallBack(LPVOID lpThreadParameter)
 {
 	char* recv_buff = (char*)malloc(RECV_BUFF_LEN);
-	// 不停的发送数据和解析数据
+	int accumulated = 0;  // 已累积的字节数
+
+	// 发送首次屏幕请求
+	Packet* req = PackPacket(CMD_SCREEN, NULL, 0);
+	send(g_client_socket, (char*)&req->header.magic, GetPacketLen(req), 0);
+	free(req);
+
 	while (1)
 	{
-		Packet* pack = PackPacket(CMD_SCREEN, NULL, 0);
-		// 发送获取屏幕请求
-		int sen_len = send(g_client_socket, (char*)pack->header.magic, GetPacketLen(pack), 0);
-		if (sen_len > 0)
+		// 接收数据，累积到缓冲区
+		int len = recv(g_client_socket, recv_buff + accumulated, RECV_BUFF_LEN - accumulated, 0);
+		if (len <= 0)
 		{
-			OutputDebugString("成功发送数据！");
+			break;  // 连接断开或出错
 		}
-		free(pack);
-		// 等待接收数据
-		int len = recv(g_client_socket, recv_buff, RECV_BUFF_LEN, 0);
-		if (len > 0)
+		accumulated += len;
+
+		// 尝试解析所有完整的数据包
+		while (accumulated > 0)
 		{
-			Packet* pack = ParsePacket(recv_buff, len);
-			if (pack != NULL)
+			Packet* pack = ParsePacket(recv_buff, accumulated);
+			if (pack == NULL)
+				break;  // 数据不完整，等待更多数据
+
+			int packet_len = GetPacketLen(pack);
+
+			// 处理图片数据
+			HGLOBAL hMen = GlobalAlloc(GMEM_MOVEABLE, 0);
+			if (hMen != NULL)
 			{
-				// 解析成功，拿到了图片数据
-				// 绘制图片信息
-				HGLOBAL hMen = GlobalAlloc(GMEM_MOVEABLE, 0);
-				if (hMen == NULL)
-				{
-					continue;
-				}
 				IStream* pStream = NULL;
 				HRESULT ret = CreateStreamOnHGlobal(hMen, true, &pStream);
-				if (ret == S_OK)
+				if (ret == S_OK && pStream != NULL)
 				{
 					ULONG length = 0;
 					pStream->Write(pack->body, pack->header.body_len, &length);
-					free(pack);
-	
-					// 把pStream指针移动到末尾
 					LARGE_INTEGER lg = { 0 };
 					pStream->Seek(lg, STREAM_SEEK_SET, NULL);
 					EnterCriticalSection(&g_cri_sec);
-					// 将数据移动到缓存里面去
 					if (!g_image.IsNull())
 					{
 						g_image.Destroy();
@@ -348,13 +354,33 @@ DWORD WINAPI SendScreenCallBack(LPVOID lpThreadParameter)
 						g_remote_height = g_image.GetHeight();
 					}
 					LeaveCriticalSection(&g_cri_sec);
-					// 更新画面，将图片移动到窗口上
 					InvalidateRect(g_hwnd, NULL, FALSE);
 					UpdateWindow(g_hwnd);
+					pStream->Release();  // fDeleteOnRelease=true，自动释放 hMen
+				}
+				else
+				{
+					GlobalFree(hMen);  // 流创建失败，手动释放
 				}
 			}
+
+			free(pack);
+			// 移除已处理的数据包，保留剩余数据
+			accumulated -= packet_len;
+			memmove(recv_buff, recv_buff + packet_len, accumulated);
+		}
+
+		// 数据全部处理完毕后，发送下一次屏幕请求
+		if (accumulated == 0)
+		{
+			Packet* req = PackPacket(CMD_SCREEN, NULL, 0);
+			send(g_client_socket, (char*)&req->header.magic, GetPacketLen(req), 0);
+			free(req);
 		}
 	}
+
+	free(recv_buff);
+	return 0;
 }
 
 // 创建一个窗口的入口函数
@@ -460,6 +486,11 @@ int InitSocket()
 	client_addr.sin_port = htons(9999);
 	client_addr.sin_addr.S_un.S_addr = inet_addr("192.168.0.106");
 
+	// 写回全局变量，供 WinMain 中的 connect 使用
+	g_client_socket = client_socket;
+	g_client_addr = client_addr;
+
+	return 0;
 }
 // main函数是控制台的入口函数
 //int main()
@@ -586,8 +617,14 @@ Packet* ParsePacket(char* buff, int len)  // 解析数据包
 			break;
 		}
 	}
+	// 检查是否有足够的数据读取 cmd 和 body_len（共8字节）
+	if (index + 8 > len)
+		return nullptr;
 	header.cmd = *(int*)(buff + index); index += 4;
 	header.body_len = *(int*)(buff + index); index += 4;
+	// 检查是否有完整的 body 数据
+	if (index + header.body_len > len)
+		return nullptr;
 
 	// 数据部分
 	if (header.body_len > 0)
