@@ -1,0 +1,7 @@
+# Visual Studio
+.vs/
+**/x64/
+*.user
+
+# WorkBuddy
+.workbuddy/

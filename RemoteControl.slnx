@@ -1,0 +1,8 @@
+<Solution>
+  <Configurations>
+    <Platform Name="x64" />
+    <Platform Name="x86" />
+  </Configurations>
+  <Project Path="Client/Client.vcxproj" Id="3274b4d3-0db8-4851-84f3-704548f984c4" />
+  <Project Path="RemoteControl/RemoteControl.vcxproj" Id="f9c1dfa3-2927-4e7c-842d-8eb4e06c2c68" />
+</Solution>
