@@ -2,76 +2,15 @@
 
 #include<iostream>
 #include<stdio.h>
+#include<winsock2.h>  // 必须先于 Windows.h：提供 socket/shutdown/SD_BOTH 等 Winsock 声明
 #include<Windows.h>
 #include<atlimage.h>
 #include<ShellScalingApi.h>
 
+#include "Common/Protocol.h"
+
 #pragma comment(lib,"ws2_32.lib")
 
-#define RECVG_BUFF_SIZE 1024 * 1024 * 1
-
-// 将这个结构体按1字节对齐
-#pragma pack(push,1)
-struct PacketHeader
-{
-	int magic;  // 4字节包头号
-	int cmd;  // 4字节命令号
-	int body_len;  // 数据长度
-};
-#pragma pack(pop)
-
-#pragma warning(push)
-#pragma warning(disable: 4200)
-struct Packet  // 定义一个协议用来区分每一次发送数据的界限,和链表很像
-{
-	PacketHeader header;  // 包头
-	char body[];  // 包数据
-};
-#pragma warning(pop)
-
-// 枚举鼠标的所有行为
-enum ENUM_MOUSE
-{
-	MOUSE_MOVE=1,  // 鼠标移动
-	MOUSE_LDOWN=2,  // 鼠标左键按下
-	MOUSE_LUP=3,  // 鼠标左键抬起
-	MOUSE_RDOWN=4,  // 鼠标右键按下
-	MOUSE_RUP=5,  // 鼠标右键抬起
-	MOUSE_MDOWN=6,  // 鼠标中键按下
-	MOUSE_MUP=7,  // 鼠标中键抬起
-	MOUSE_LCLICK=8,  // 鼠标左键单击
-	MOUSE_RCLICK=9,  // 鼠标右键单击
-	MOUSE_MCLICK=10,  // 鼠标中键单击
-	MOUSE_LDCLICK=11,  // 鼠标左键双击
-	MOUSE_RDCLICK=12,  // 鼠标右键双击
-	MOUSE_MDCLICK=13  // 鼠标中键双击
-};
-
-// 定义一个鼠标结构体
-struct Mouse
-{
-	int action;// 鼠标行为
-	POINT ptXY;  // 鼠标的坐标
-};
-
-// 定义一个键盘结构体
-struct KeyBoard
-{
-	int virtual_code;  // 虚拟码
-	int key_status;  // 0代表按下，1代表松开
-};
-
-enum CMD
-{
-	CMD_SCREEN = 1,
-	CMD_MOUSE = 2,
-	CMD_KEYBOARD = 4,
-	CMD_TESTCONNECT=2026
-};
-
-Packet* ParsePacket(char* buff, int len);
-int GetPacketLen(Packet* pck);
-Packet* PackPacket(int cmd, char* buff, int buff_len);
 int HandleCommand(Packet* packet);
 int HandleScreen(Packet* packet);
 int HandleMouse(Packet* packet);
@@ -85,6 +24,11 @@ SOCKET g_client_socket;
 unsigned long g_screen_thread_id = 0;
 unsigned long g_mouse_thread_id = 0;
 unsigned long g_keyboard_thread_id = 0;
+
+// 工作线程句柄（用于退出时等待线程结束，避免对已关闭 socket 操作的竞态崩溃）
+HANDLE g_screen_thread = NULL;
+HANDLE g_mouse_thread = NULL;
+HANDLE g_keyboard_thread = NULL;
 
 #define WM_HANDLE_SCREEN (WM_USER + 1)
 #define WM_HANDLE_MOUSE (WM_USER + 2)
@@ -137,6 +81,21 @@ DWORD WINAPI HandleKeyBoardThreadFuc(LPVOID lpThreadParameter)
 }
 int main()
 {
+	// 防止本机测试时控制台"快速编辑模式"(QuickEdit)被鼠标点击/拖选触发，
+	// 导致 printf 阻塞、截屏线程停摆、客户端画面冻结的经典陷阱
+	HANDLE hConsoleIn = GetStdHandle(STD_INPUT_HANDLE);
+	if (hConsoleIn != INVALID_HANDLE_VALUE)
+	{
+		DWORD consoleMode = 0;
+		if (GetConsoleMode(hConsoleIn, &consoleMode))
+		{
+			SetConsoleMode(hConsoleIn, consoleMode & ~ENABLE_QUICK_EDIT_MODE);
+		}
+	}
+
+	// 开启 DPI 动态感知（进程级设置，只需一次），才能拿到屏幕的真实物理宽高
+	SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
 	// 服务器网络编程的步骤
 
 	if (InitServer() != 0)
@@ -146,9 +105,9 @@ int main()
 	}
 
 	// 为每个命令单独开辟一条线程
-	CreateThread(NULL,0, HandleScreenThreadFuc,NULL,0,&g_screen_thread_id);
-	CreateThread(NULL, 0, HandleMouseThreadFuc, NULL, 0, &g_mouse_thread_id);
-	CreateThread(NULL, 0, HandleKeyBoardThreadFuc, NULL, 0, &g_keyboard_thread_id);
+	g_screen_thread = CreateThread(NULL,0, HandleScreenThreadFuc,NULL,0,&g_screen_thread_id);
+	g_mouse_thread = CreateThread(NULL, 0, HandleMouseThreadFuc, NULL, 0, &g_mouse_thread_id);
+	g_keyboard_thread = CreateThread(NULL, 0, HandleKeyBoardThreadFuc, NULL, 0, &g_keyboard_thread_id);
 	// 向线程里提前post一个消息用于激活消息队列
 	PostThreadMessage(g_screen_thread_id, WM_HANDLE_INVOKE_MSG_LOOP, NULL, NULL);
 	PostThreadMessage(g_mouse_thread_id, WM_HANDLE_INVOKE_MSG_LOOP, NULL, NULL);
@@ -168,14 +127,14 @@ int main()
 	std::cout << "\n";
 
 	// 6、等待客户端socket发送数据（上面建立连接成功后才会到这里）
-	char* buff = (char*)malloc(RECVG_BUFF_SIZE);  // 存放接收的数据（接收缓存）
+	char* buff = (char*)malloc(RECV_BUFF_SIZE);  // 存放接收的数据（接收缓存）
 
 	static int index = 0;
 
 	while (1)
 	{
 		// 返回接收数据的长度
-		int len = recv(g_client_socket, buff + index, RECVG_BUFF_SIZE - index, 0);
+		int len = recv(g_client_socket, buff + index, RECV_BUFF_SIZE - index, 0);
 		if (len > 0)
 		{
 			index += len;
@@ -191,22 +150,23 @@ int main()
 		{
 			std::cout << "开始解析数据\r\n";
 			// 依照协议来解析数据
-			Packet* packet = ParsePacket(buff, index);
-			while (packet != NULL && index > 0)
+			int consumed = 0;
+			Packet* packet = ParsePacket(buff, index, &consumed);
+			while (packet != NULL && index > 0)  // 只要解析出来了数据包就继续解析，直到没有数据包为止
 			{
-				if (packet == nullptr)
-				{
-					continue;
-				}
-				if (packet != NULL)
-				{
-					index = index - GetPacketLen(packet);
-					memmove(buff, buff + GetPacketLen(packet), index);
+				index -= consumed;
+				memmove(buff, buff + consumed, index);
 
-					HandleCommand(packet);
-					//free(packet);
-				}
-				packet = ParsePacket(buff, index);
+				HandleCommand(packet);
+
+				consumed = 0;
+				packet = ParsePacket(buff, index, &consumed);
+			}
+
+			// 防御：缓冲区被无法解析的数据填满时丢弃重置，避免 recv 长度为 0 被误判为断连
+			if (index >= RECV_BUFF_SIZE)
+			{
+				index = 0;
 			}
 		}
 		
@@ -237,12 +197,25 @@ int main()
 		//// Sleep(500);
 	}
 	
+	// 优雅关闭：先挂断连接使工作线程中可能阻塞的 send 快速失败，
+	// 再通知各工作线程退出并等待其结束，最后才关闭 socket，避免竞态崩溃
+	shutdown(g_client_socket, SD_BOTH);
+	PostThreadMessage(g_screen_thread_id, WM_QUIT, 0, 0);
+	PostThreadMessage(g_mouse_thread_id, WM_QUIT, 0, 0);
+	PostThreadMessage(g_keyboard_thread_id, WM_QUIT, 0, 0);
+	HANDLE threads[3] = { g_screen_thread, g_mouse_thread, g_keyboard_thread };
+	WaitForMultipleObjects(3, threads, TRUE, 3000);
+	CloseHandle(g_screen_thread);
+	CloseHandle(g_mouse_thread);
+	CloseHandle(g_keyboard_thread);
+
 	// 关闭套接字
 	closesocket(g_server_socket);
 	closesocket(g_client_socket);
 
 	// 清除
 	WSACleanup();
+	return 0;
 }
 
 int InitServer()
@@ -267,7 +240,7 @@ int InitServer()
 	server_addr.sin_family = AF_INET;
 	server_addr.sin_port = htons(9999);  //监听的端口号
 	// inet_addr把地址转化为网络字节序
-	server_addr.sin_addr.S_un.S_addr = inet_addr("192.168.0.106");  // 192.168.0.106 表示监听所有特定ip主机
+	server_addr.sin_addr.S_un.S_addr = INADDR_ANY;  // 监听所有网络接口
 
 	if (bind(server_socket, (SOCKADDR*)&server_addr, sizeof(SOCKADDR_IN)) == SOCKET_ERROR)
 	{
@@ -288,62 +261,73 @@ int InitServer()
 	return 0;
 }
 
-Packet* ParsePacket(char* buff, int len)  // 解析数据包
+Packet* ParsePacket(char* buff, int len, int* out_consumed)  // 解析数据包，len:缓冲区的有效长度，out_consumed:输出实际消耗的字节数（含前方垃圾）
 {
+	if (out_consumed != NULL) *out_consumed = 0;
+
 	Packet* ppck = nullptr;
 
 	// 4字节包头  4字节命令号  4字节数据长度  数据
 	PacketHeader header = { 0 };
 	int index = 0;  // 用来记录当前解析到哪里了
-	for (; index < len; index++)
-	{
-		// 找包头
-		if (*(int*)(buff + index) == 0x55AA77CC)
-		{
-			header.magic = *(int*)(buff + index);
-			index += 4;
-			break;
-		}
-	}
-	// 检查是否有足够的数据读取 cmd 和 body_len（共8字节）
-	if (index + 8 > len)
-		return nullptr;
-	header.cmd = *(int*)(buff + index); index += 4;
-	header.body_len = *(int*)(buff + index); index += 4;
-	// 检查是否有完整的 body 数据
-	if (index + header.body_len > len)
-		return nullptr;
 
-	if (header.body_len == 0)
+	while (true)  // 扫描并跳过误同步的假包头（图像压缩数据中可能恰好出现 magic 值）
+	{
+		// 找包头（读到 len-4 为止，避免在缓冲区末尾越界读取）
+		bool found = false;
+		for (; index + 4 <= len; index++)
+		{
+			if (*(int*)(buff + index) == 0x55AA77CC)
+			{
+				header.magic = *(int*)(buff + index);
+				index += 4;
+				found = true;
+				break;
+			}
+		}
+		if (!found)
+			return nullptr;
+		// 检查是否有足够的数据读取 cmd 和 body_len（共8字节），不足则说明这两个字段还没收全，数据包不完整，直接返回空指针
+		if (index + 8 > len)
+			return nullptr;
+		header.cmd = *(int*)(buff + index); index += 4;
+		header.body_len = *(int*)(buff + index); index += 4;
+		// body_len 合法性校验：负值或超过接收缓冲区上限 → 判定为误同步的假包头，跳过并继续扫描下一个 magic
+		if (header.body_len < 0 || header.body_len > RECV_BUFF_SIZE)
+			continue;
+		// 检查是否有完整的 body 数据，如果超出，说明数据体还没收全，数据包不完整，返回空指针
+		if (index + header.body_len > len)
+			return nullptr;
+		break;  // 找到合法完整的数据包
+	}
+
+	if (header.body_len == 0)  // 如果数据体长度为0，说明没有数据体，直接创建一个空的 Packet 结构体
 	{
 		// +1 for null terminator，避免 body[0] 越界写入
-		ppck = (Packet*)malloc(sizeof(PacketHeader) + 1);
+		ppck = (Packet*)malloc(sizeof(PacketHeader) + 1);  // // `sizeof(PacketHeader)` 是包头大小，`+1` 是为了存一个字符串结束符 `\0`
 		memcpy(&ppck->header, &header, sizeof(PacketHeader));
 		ppck->body[0] = '\0';
 	}
-	// 数据部分
+	// 有效数据部分
 	if (header.body_len > 0)
 	{
 		// 创建缓冲区 (+1 for null terminator)
-		ppck = (Packet*)malloc(sizeof(PacketHeader) + header.body_len + 1);
+		ppck = (Packet*)malloc(sizeof(PacketHeader) + header.body_len + 1); //包头大小 + 数据体长度 + 1 字节（字符串结束符）
 		// 拷贝包头
-		memcpy(&ppck->header, &header, sizeof(PacketHeader));
+		memcpy(&ppck->header, &header, sizeof(PacketHeader)); //拷贝包头到新结构体
 		// 拷贝数据
-		memcpy(ppck->body, buff + index, header.body_len);
+		memcpy(ppck->body, buff + index, header.body_len); //从缓冲区的游标位置开始，拷贝 `body_len` 字节到 `body` 数组中
 		ppck->body[header.body_len] = '\0';  // null-terminate
 	}
+
+	// 记录实际消耗的缓冲区字节数（magic 前的垃圾字节 + 协议包全长）
+	if (out_consumed != NULL)
+		*out_consumed = index + header.body_len;
 
 	return ppck;
 }
 
-int GetPacketLen(Packet* pck)
-{
-	if (pck != NULL)
-	{
-		return pck->header.body_len + sizeof(PacketHeader);
-	}
-	return 0;
-}
+// GetPacketLen 已移至 Common/Protocol.h（内联函数）
 
 Packet* PackPacket(int cmd, char* buff, int buff_len)
 {
@@ -382,8 +366,9 @@ int HandleCommand(Packet* packet)
 		//ret = HandleKeyBoard(packet);
 		break;
 		
-	case CMD_TESTCONNECT:  // 测试命令
+	case CMD_TESTCONNECT:  // 测试命令（同步路径，需自行释放）
 		ret = HandleTestConnect(packet);
+		free(packet);
 		break;
 
 	default:
@@ -392,7 +377,7 @@ int HandleCommand(Packet* packet)
 	return ret;
 }
 
-int HandleScreen(Packet* packet)
+int HandleScreen(Packet* packet) 
 {
 	// 获取本地屏幕
 	CImage image;
@@ -403,8 +388,6 @@ int HandleScreen(Packet* packet)
 	// 获取屏幕像素位宽
 	int bitWidth = GetDeviceCaps(hScreen, BITSPIXEL);
 	std::cout << "bitWidth: " << bitWidth << "\r\n";
-	// 开启Dpi的动态感知才能拿到屏幕的真实宽高
-	SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
 	// 获取屏幕的宽高（以像素味单位）
 	int sWidth = GetSystemMetrics(SM_CXSCREEN);
@@ -417,6 +400,26 @@ int HandleScreen(Packet* packet)
 
 	// 释放屏幕的上下文
 	ReleaseDC(NULL, hScreen);
+
+	// 遮蔽客户端窗口区域，防止"无限镜厅"效应——仅作兜底：
+	// 客户端已通过 SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) 在 DWM 级排除捕获，
+	// 此时其窗口在截屏中显示为背景画面，无需涂黑；仅当窗口无防捕获保护时才涂黑遮蔽。
+	// 按窗口类名+标题双重匹配，避免误伤其他同名标题的窗口
+	HWND hClientWnd = FindWindowA("MainWindow", "远程控制");
+	if (hClientWnd != NULL && IsWindowVisible(hClientWnd))
+	{
+		DWORD affinity = WDA_NONE;
+		BOOL queried = GetWindowDisplayAffinity(hClientWnd, &affinity);
+		if (!queried || affinity == WDA_NONE)
+		{
+			RECT cr;
+			GetWindowRect(hClientWnd, &cr);
+			HDC hdcImg = image.GetDC();
+			HBRUSH blackBrush = (HBRUSH)GetStockObject(BLACK_BRUSH);
+			FillRect(hdcImg, &cr, blackBrush);
+			image.ReleaseDC();
+		}
+	}
 
 	// 从堆上申请一块可移动的内存空间
 	HGLOBAL hMen = GlobalAlloc(GMEM_MOVEABLE, 0);
@@ -431,8 +434,8 @@ int HandleScreen(Packet* packet)
 	HRESULT ret = CreateStreamOnHGlobal(hMen, 0, &pStream);
 	if (ret == S_OK)
 	{
-		// 将文件保存到内存流里
-		image.Save(pStream, ::Gdiplus::ImageFormatPNG);
+		// 将图像以 JPEG 保存到内存流（同画质下体积约为 PNG 的 1/5~1/10，大幅降低超缓冲/跳帧概率）
+		image.Save(pStream, ::Gdiplus::ImageFormatJPEG);
 		// 将流指针放到开头
 		LARGE_INTEGER lg = { 0 };
 		pStream->Seek(lg, STREAM_SEEK_SET, NULL);
@@ -440,22 +443,33 @@ int HandleScreen(Packet* packet)
 		char* pdata = (char*)GlobalLock(hMen);
 		// 获取流长度
 		int len = GlobalSize(hMen);
-		// 发送数据（循环发送直到全部发完）
-		Packet* packet = PackPacket(CMD_SCREEN, pdata, len);
-		int total_len = GetPacketLen(packet);
-		int sent = 0;
-		while (sent < total_len)
+		// 防止帧过大超出客户端缓冲区；但跳帧必须应答空帧，否则客户端会死等该请求的响应而永久冻结
+		if (len > 6 * 1024 * 1024)
 		{
-			int ret = send(g_client_socket, (char*)&packet->header.magic + sent, total_len - sent, 0);
-			if (ret == SOCKET_ERROR)
-			{
-				printf("发送失败\r\n");
-				break;
-			}
-			sent += ret;
+			printf("帧过大(%d bytes)，跳过此帧并应答空帧\r\n", len);
+			Packet* ack_packet = PackPacket(CMD_SCREEN, NULL, 0);
+			send(g_client_socket, (char*)&ack_packet->header.magic, GetPacketLen(ack_packet), 0);
+			free(ack_packet);
 		}
-		printf("发送成功:%d\r\n", sent);
-		free(packet);
+		else
+		{
+			// 发送数据（循环发送直到全部发完）
+			Packet* send_packet = PackPacket(CMD_SCREEN, pdata, len);
+			int total_len = GetPacketLen(send_packet);
+			int sent = 0;
+			while (sent < total_len)
+			{
+				int ret = send(g_client_socket, (char*)&send_packet->header.magic + sent, total_len - sent, 0);
+				if (ret == SOCKET_ERROR)
+				{
+					printf("发送失败\r\n");
+					break;
+				}
+				sent += ret;
+			}
+			printf("发送成功:%d\r\n", sent);
+			free(send_packet);
+		}
 		// 解锁内存
 		GlobalUnlock(hMen);
 	}
@@ -474,7 +488,7 @@ int HandleScreen(Packet* packet)
 	return 0;
 }
 
-int HandleMouse(Packet* packet)
+int HandleMouse(Packet* packet) // 根据客户端发来的数据包，解析出鼠标的行为和坐标，然后模拟鼠标的操作
 {
 	// 先从结构体中提取出鼠标的信息
 	Mouse mouse;
@@ -535,16 +549,17 @@ int HandleMouse(Packet* packet)
 	return 0;
 }
 
-int HandleKeyBoard(Packet* packet)
+int HandleKeyBoard(Packet* packet) // 根据客户端发来的数据包，解析出键盘的虚拟码和按键状态，然后模拟键盘的操作
 {
 	KeyBoard key_board;
+	// 将数据包中的内容拷贝到键盘结构体中
 	memcpy(&key_board.virtual_code, packet->body, packet->header.body_len);
 	INPUT input = { 0 };
 	input.type = INPUT_KEYBOARD;
 	input.ki.wVk = key_board.virtual_code;
 	input.ki.wScan = 0;
 	input.ki.time = 0;
-	input.ki.dwFlags = key_board.key_status;// 按钮状态
+	input.ki.dwFlags = (key_board.key_status == 1) ? KEYEVENTF_KEYUP : 0;
 	input.ki.dwExtraInfo = 0;
 	
 	int ret = SendInput(1, &input, sizeof(INPUT));
